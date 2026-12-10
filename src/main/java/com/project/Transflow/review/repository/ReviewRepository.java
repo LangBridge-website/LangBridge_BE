@@ -30,6 +30,10 @@ public interface ReviewRepository extends JpaRepository<Review, Long> {
             @Param("documentIds") List<Long> documentIds,
             @Param("status") String status);
 
+    @Query("SELECT r FROM Review r JOIN FETCH r.document LEFT JOIN FETCH r.reviewer WHERE r.document.id IN :documentIds ORDER BY r.updatedAt DESC")
+    List<Review> findByDocumentIdsWithDocumentAndReviewerOrderByUpdatedAtDesc(
+            @Param("documentIds") List<Long> documentIds);
+
     Optional<Review> findByDocument_IdAndDocumentVersion_Id(Long documentId, Long documentVersionId);
 
     Optional<Review> findTopByDocument_IdAndStatusOrderByFinalApprovalAtDesc(Long documentId, String status);
