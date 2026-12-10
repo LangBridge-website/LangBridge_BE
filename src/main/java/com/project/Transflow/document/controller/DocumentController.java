@@ -372,7 +372,9 @@ public class DocumentController {
     public ResponseEntity<DocumentResponse> startTranslation(
             @Parameter(hidden = true) @RequestHeader(value = "Authorization", required = false) String authHeader,
             @Parameter(description = "원문 문서 ID", required = true, example = "1")
-            @PathVariable Long documentId) {
+            @PathVariable Long documentId,
+            @Parameter(description = "기존 진행 중 내 복사본을 삭제하고 새로 시작할지 여부")
+            @RequestParam(defaultValue = "false") boolean replaceExisting) {
 
         Long userId = null;
         if (authHeader != null && !authHeader.isEmpty()) {
@@ -385,34 +387,43 @@ public class DocumentController {
         if (userId == null) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
         }
-        DocumentResponse response = documentService.createCopyForTranslation(documentId, userId);
+        DocumentResponse response = documentService.createCopyForTranslation(documentId, userId, replaceExisting);
         return ResponseEntity.status(HttpStatus.CREATED).body(response);
     }
 
     @Operation(
-            summary = "이어서 작업 (복사본 생성, 관리자 전용)",
-            description = "다른 사용자의 문서를 이어받아 새 복사본을 생성합니다. 관리자만 호출 가능합니다."
+            summary = "이어받기 (다른 사용자 번역 복사본 생성)",
+            description = "다른 사용자의 번역 문서를 이어받아 본인 전용 새 복사본을 생성합니다. 봉사자/관리자 모두 사용 가능합니다."
     )
     @ApiResponses({
             @ApiResponse(responseCode = "201", description = "복사본 생성 성공",
                     content = @Content(schema = @Schema(implementation = DocumentResponse.class))),
-            @ApiResponse(responseCode = "403", description = "관리자 권한 필요"),
-            @ApiResponse(responseCode = "404", description = "문서를 찾을 수 없음")
+            @ApiResponse(responseCode = "401", description = "인증 필요"),
+            @ApiResponse(responseCode = "404", description = "문서를 찾을 수 없음"),
+            @ApiResponse(responseCode = "409", description = "이미 동일 원문에 진행 중인 내 작업본 존재")
     })
     @PostMapping("/{documentId}/copy-for-continuation")
     public ResponseEntity<DocumentResponse> copyForContinuation(
             @Parameter(hidden = true) @RequestHeader(value = "Authorization", required = false) String authHeader,
             @Parameter(description = "이어받을 문서 ID", required = true, example = "1")
-            @PathVariable Long documentId) {
+            @PathVariable Long documentId,
+            @Parameter(description = "기존 진행 중 내 복사본을 삭제하고 이어받을지 여부")
+            @RequestParam(defaultValue = "false") boolean replaceExisting) {
 
         if (authHeader == null || authHeader.isEmpty()) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
         }
-        if (!adminAuthUtil.isAdminOrAbove(authHeader)) {
-            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        Long userId;
+        try {
+            userId = adminAuthUtil.getUserIdFromToken(authHeader);
+        } catch (Exception e) {
+            log.warn("토큰에서 사용자 ID 추출 실패: {}", e.getMessage());
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
         }
-        Long userId = adminAuthUtil.getUserIdFromToken(authHeader);
-        DocumentResponse response = documentService.createCopyForContinuation(documentId, userId);
+        if (userId == null) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
+        }
+        DocumentResponse response = documentService.createCopyForContinuation(documentId, userId, replaceExisting);
         return ResponseEntity.status(HttpStatus.CREATED).body(response);
     }
 
@@ -630,12 +641,12 @@ public class DocumentController {
     }
 
     @Operation(
-            summary = "문서 삭제",
-            description = "문서를 삭제합니다. 권한: 관리자 이상 (roleLevel 1, 2)"
+            summary = "문서 삭제 (관리자 전체 / 봉사자 본인 작업 중 복사본 중단)",
+            description = "관리자는 모든 문서를 삭제할 수 있으며, 일반 봉사자는 본인이 생성한 번역 중(IN_TRANSLATION) 복사본만 작업 중단(삭제)할 수 있습니다."
     )
     @ApiResponses({
             @ApiResponse(responseCode = "200", description = "삭제 성공"),
-            @ApiResponse(responseCode = "403", description = "권한 없음 (관리자 권한 필요)"),
+            @ApiResponse(responseCode = "403", description = "권한 없음"),
             @ApiResponse(responseCode = "404", description = "문서를 찾을 수 없음")
     })
     @DeleteMapping("/{id}")
@@ -644,13 +655,17 @@ public class DocumentController {
             @Parameter(description = "문서 ID", required = true, example = "1")
             @PathVariable Long id) {
 
-        // 권한 체크 (관리자 이상)
-        if (!adminAuthUtil.isAdminOrAbove(authHeader)) {
-            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        if (adminAuthUtil.isAdminOrAbove(authHeader)) {
+            documentService.deleteDocument(id);
+            return ResponseEntity.ok(Map.of("success", true, "message", "문서가 삭제되었습니다."));
         }
 
-        documentService.deleteDocument(id);
-        return ResponseEntity.ok(Map.of("success", true, "message", "문서가 삭제되었습니다."));
+        Long userId = adminAuthUtil.getUserIdFromToken(authHeader);
+        if (userId == null) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
+        }
+        documentService.deleteMyCopy(id, userId);
+        return ResponseEntity.ok(Map.of("success", true, "message", "진행 중인 번역 작업이 중단(삭제)되었습니다."));
     }
 }
 

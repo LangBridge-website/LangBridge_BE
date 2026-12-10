@@ -20,6 +20,7 @@ import com.project.Transflow.document.service.HandoverHistoryService;
 import com.project.Transflow.document.entity.HandoverHistory;
 import com.project.Transflow.task.entity.TranslationTask;
 import com.project.Transflow.task.repository.TranslationTaskRepository;
+import com.project.Transflow.document.repository.DocumentCommentRepository;
 import com.project.Transflow.document.repository.DocumentFavoriteRepository;
 import com.project.Transflow.document.repository.HandoverHistoryRepository;
 import com.project.Transflow.review.repository.ReviewRepository;
@@ -62,6 +63,7 @@ public class DocumentService {
     private final HandoverHistoryService handoverHistoryService;
     private final TranslationTaskRepository translationTaskRepository;
     private final DocumentFavoriteRepository documentFavoriteRepository;
+    private final DocumentCommentRepository documentCommentRepository;
     private final HandoverHistoryRepository handoverHistoryRepository;
     private final ReviewRepository reviewRepository;
     private final ReviewService reviewService;
@@ -137,8 +139,15 @@ public class DocumentService {
     @Transactional(readOnly = true)
     public Optional<DocumentResponse> findMyCopyBySourceId(Long sourceDocumentId, Long userId) {
         if (sourceDocumentId == null || userId == null) return Optional.empty();
-        return documentRepository.findBySourceDocument_IdAndCreatedBy_Id(sourceDocumentId, userId)
-                .map(this::toResponse);
+        List<Document> inTranslationCopies = documentRepository
+                .findBySourceDocument_IdAndCreatedBy_IdAndStatusOrderByUpdatedAtDesc(
+                        sourceDocumentId, userId, "IN_TRANSLATION");
+        if (!inTranslationCopies.isEmpty()) {
+            return Optional.of(toResponse(inTranslationCopies.get(0)));
+        }
+        List<Document> anyCopies = documentRepository
+                .findBySourceDocument_IdAndCreatedBy_IdOrderByUpdatedAtDesc(sourceDocumentId, userId);
+        return anyCopies.isEmpty() ? Optional.empty() : Optional.of(toResponse(anyCopies.get(0)));
     }
 
     @Transactional(readOnly = true)
@@ -727,13 +736,36 @@ public class DocumentService {
      */
     @Transactional
     public DocumentResponse createCopyForTranslation(Long sourceDocumentId, Long userId) {
+        return createCopyForTranslation(sourceDocumentId, userId, false);
+    }
+
+    /**
+     * 봉사자/관리자: 원문 문서에서 번역용 복사본을 생성하고 작업을 시작합니다.
+     * 1인 1원문 1작업본(IN_TRANSLATION) 원칙을 적용하며, replaceExisting=true 시 기존 진행 중 복사본을 삭제 후 새로 생성합니다.
+     */
+    @Transactional
+    public DocumentResponse createCopyForTranslation(Long sourceDocumentId, Long userId, boolean replaceExisting) {
         Document source = documentRepository.findById(sourceDocumentId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "원문 문서를 찾을 수 없습니다."));
         if (source.getSourceDocument() != null) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "원문 문서만 번역 시작할 수 있습니다. 복사본에서 시작하려면 관리자용 '이어서 작업'을 사용하세요.");
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "원문 문서만 번역 시작할 수 있습니다. 복사본에서 이어하려면 '이어받기'를 사용하세요.");
         }
         User user = userRepository.findById(userId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.BAD_REQUEST, "사용자를 찾을 수 없습니다."));
+
+        List<Document> existingInTranslation = documentRepository
+                .findBySourceDocument_IdAndCreatedBy_IdAndStatusOrderByUpdatedAtDesc(
+                        sourceDocumentId, userId, "IN_TRANSLATION");
+        if (!existingInTranslation.isEmpty()) {
+            if (!replaceExisting) {
+                throw new ResponseStatusException(
+                        HttpStatus.CONFLICT,
+                        "이미 이 문서에서 번역 중인 작업본이 있습니다. 기존 번역을 이어하거나 작업 중단 후 새로 시작해 주세요.");
+            }
+            for (Document oldCopy : existingInTranslation) {
+                deleteSingleDocumentWithRelations(oldCopy.getId());
+            }
+        }
 
         Document copy = Document.builder()
                 .title(source.getTitle())
@@ -817,13 +849,42 @@ public class DocumentService {
      */
     @Transactional
     public DocumentResponse createCopyForContinuation(Long fromDocumentId, Long userId) {
+        return createCopyForContinuation(fromDocumentId, userId, false);
+    }
+
+    /**
+     * 봉사자/관리자: 다른 사용자의 번역 복사본을 이어받아 본인 전용 새 복사본을 생성합니다.
+     * 1인 1원문 1작업본(IN_TRANSLATION) 원칙을 적용하며, replaceExisting=true 시 기존 진행 중 복사본을 삭제 후 이어받습니다.
+     */
+    @Transactional
+    public DocumentResponse createCopyForContinuation(Long fromDocumentId, Long userId, boolean replaceExisting) {
         Document fromDoc = documentRepository.findById(fromDocumentId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "문서를 찾을 수 없습니다."));
         User user = userRepository.findById(userId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.BAD_REQUEST, "사용자를 찾을 수 없습니다."));
 
+        if (fromDoc.getSourceDocument() != null
+                && fromDoc.getCreatedBy() != null
+                && fromDoc.getCreatedBy().getId().equals(userId)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "이미 본인이 작업 중인 문서입니다. '이어하기'를 이용해 주세요.");
+        }
+
         Document source = fromDoc.getSourceDocument() != null ? fromDoc.getSourceDocument() : fromDoc;
         Long sourceId = source.getId();
+
+        List<Document> existingInTranslation = documentRepository
+                .findBySourceDocument_IdAndCreatedBy_IdAndStatusOrderByUpdatedAtDesc(
+                        sourceId, userId, "IN_TRANSLATION");
+        if (!existingInTranslation.isEmpty()) {
+            if (!replaceExisting) {
+                throw new ResponseStatusException(
+                        HttpStatus.CONFLICT,
+                        "이미 이 원문에서 번역 중인 내 작업본이 있습니다. 기존 번역을 이어하거나 작업 중단 후 이어받아 주세요.");
+            }
+            for (Document oldCopy : existingInTranslation) {
+                deleteSingleDocumentWithRelations(oldCopy.getId());
+            }
+        }
 
         Document copy = Document.builder()
                 .title(fromDoc.getTitle())
@@ -927,7 +988,28 @@ public class DocumentService {
     }
 
     /**
-     * 단일 문서에 매달린 관련 데이터(작업, 즐겨찾기, 인계, 버전)를 정리하고 문서 자체를 삭제한다.
+     * 봉사자 본인 복사본 작업 중단(삭제).
+     * 원문은 삭제할 수 없으며, 본인이 생성한 IN_TRANSLATION 상태의 복사본만 삭제 가능합니다.
+     */
+    @Transactional
+    public void deleteMyCopy(Long documentId, Long userId) {
+        Document document = documentRepository.findById(documentId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "문서를 찾을 수 없습니다."));
+        if (document.getSourceDocument() == null) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "원문 문서는 관리자만 삭제할 수 있습니다.");
+        }
+        if (document.getCreatedBy() == null || !document.getCreatedBy().getId().equals(userId)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "본인이 생성한 번역 복사본만 중단(삭제)할 수 있습니다.");
+        }
+        if (!"IN_TRANSLATION".equals(document.getStatus())) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "번역 중인 상태의 복사본만 중단(삭제)할 수 있습니다.");
+        }
+        deleteSingleDocumentWithRelations(documentId);
+        log.info("봉사자 본인 복사본 작업 중단(삭제) 완료: documentId={}, userId={}", documentId, userId);
+    }
+
+    /**
+     * 단일 문서에 매달린 관련 데이터(작업, 즐겨찾기, 댓글, 인계, 버전)를 정리하고 문서 자체를 삭제한다.
      */
     @Transactional
     protected void deleteSingleDocumentWithRelations(Long documentId) {
@@ -940,6 +1022,9 @@ public class DocumentService {
 
         // 즐겨찾기 삭제
         documentFavoriteRepository.deleteByDocument_Id(documentId);
+
+        // 댓글 삭제
+        documentCommentRepository.deleteByDocument_Id(documentId);
 
         // 인계 히스토리 삭제
         handoverHistoryRepository.deleteByDocument_Id(documentId);
