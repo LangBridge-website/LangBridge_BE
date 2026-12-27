@@ -109,6 +109,7 @@ deepl:
   api:
 
     url: ${DEEPL_API_URL:https://api-free.deepl.com/v2/translate}
+    model-type: ${DEEPL_MODEL_TYPE:quality_optimized}
     # key: ${DEEPL_API_KEY:}  # 더 이상 사용하지 않음 (DB에서 관리)
 
 # creation.kr 자동 게시 설정
