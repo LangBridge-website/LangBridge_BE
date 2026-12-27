@@ -11,5 +11,6 @@ public class DeepLResponse {
     public static class Translation {
         private String detected_source_language;
         private String text;
+        private String model_type_used;
     }
 }
